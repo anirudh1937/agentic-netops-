@@ -20,6 +20,25 @@ from typing import Generator
 import asyncpg
 import pytest
 
+
+def _docker_names_unused(container: str, volume: str) -> bool:
+    """Check if docker container or volume name already exists."""
+    result = subprocess.run(
+        ["docker", "ps", "-a", "--format", "{{.Names}}"],
+        capture_output=True,
+        text=True,
+    ).stdout.splitlines()
+    if container in result:
+        return False
+    result = subprocess.run(
+        ["docker", "volume", "ls", "--format", "{{.Name}}"],
+        capture_output=True,
+        text=True,
+    ).stdout.splitlines()
+    if volume in result:
+        return False
+    return True
+
 from ..postgres_test_support import (
     TEST_DATABASE_URL_ENV,
     DisposablePostgresTarget,
@@ -27,6 +46,7 @@ from ..postgres_test_support import (
     assert_disposable_database_name,
     load_disposable_test_target,
     parse_disposable_test_url,
+    temporary_alembic_database_url,
 )
 
 DOCKER_IMAGE = "postgres:16"
@@ -175,6 +195,33 @@ def disposable_postgres_cluster() -> Generator[DisposablePostgresTarget, None, N
                 f"PostgreSQL container {container} did not become ready"
             )
 
+        # Brief pause to allow PostgreSQL to fully initialize after pg_isready
+        # returns success. This avoids "the database system is shutting down"
+        # errors when executing roles.sql immediately after the readiness check.
+        time.sleep(3)
+
+        # Execute roles.sql as bootstrap administrator using the container's
+        # superuser credentials. This creates the application roles (netops_owner,
+        # netops_migrator, netops_runtime, netops_auth, netops_maintenance), the
+        # netops schema, and RLS policy definitions.
+        # Use docker cp to copy the script into the container (psql is not on the
+        # Windows host PATH), then run psql -f inside the container.
+        subprocess.run(
+            ["docker", "cp", "scripts/db/roles.sql", f"{container}:/tmp/roles.sql"],
+            capture_output=True,
+            text=True,
+        )
+        result = subprocess.run(
+            ["docker", "exec", container, "psql", "-U", db_user, "-d", database,
+             "-f", "/tmp/roles.sql"],
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"roles.sql execution failed: {result.stderr}"
+            )
+
         async def _configure_roles() -> DisposablePostgresTarget:
             url = (
                 f"postgresql+asyncpg://{db_user}:{password}@{host}:{host_port}/{database}"
@@ -210,6 +257,17 @@ def disposable_postgres_cluster() -> Generator[DisposablePostgresTarget, None, N
         return asyncio.run(_configure_roles())
 
     target = _setup_and_yield()
+
+    # Step 5: Apply Alembic migrations using the temporary database URL context manager.
+    # This temporarily sets NETOPS_DATABASE_URL to the disposable test database,
+    # runs alembic upgrade head, then restores the previous value.
+    with temporary_alembic_database_url(target) as _:
+        subprocess.run(
+            ["python", "-m", "alembic", "upgrade", "head"],
+            capture_output=True,
+            text=True,
+        )
+
     try:
         yield target
     finally:

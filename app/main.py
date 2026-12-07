@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from app.api.agent import (
@@ -33,7 +33,13 @@ from app.connectors import (
     available_vendors,
     make_connector,
 )
+from app.auth.dependencies import (
+    get_authenticated_user,
+    check_organization_membership,
+    establish_tenant_context,
+)
 from app.db.session import dispose_db, init_db
+from app.db.uow_fastapi import get_uow
 from app.diagnosis import DiagnosisResult, diagnose_network_issue
 from app.freshness import assess_freshness, read_stale_threshold_seconds
 from app.inventory import Vendor
@@ -147,6 +153,76 @@ def _polling_enabled() -> bool:
 
 app = FastAPI(title="Agentic NetOps", lifespan=app_lifespan)
 DASHBOARD_PATH = Path(__file__).parent / "dashboard" / "index.html"
+
+
+@app.post("/api/organizations/{org_id}/members")
+async def verify_organization_member(
+    org_id: str,
+    uow: UnitOfWork = Depends(get_uow),
+    authenticated_user: uuid.UUID = Depends(get_authenticated_user),
+    org: uuid.UUID = Depends(check_organization_membership),
+    established_org: uuid.UUID = Depends(establish_tenant_context),
+) -> dict:
+    """Verify that an authenticated user is an active member of the
+    requested organization and establish transaction-local tenant context.
+
+    Dependency injection order enforces the required security sequence:
+
+    1. ``get_uow`` creates a request-scoped UnitOfWork.
+    2. ``get_authenticated_user`` validates the Bearer token and returns
+       the user ID (HTTP 401 if missing/invalid/expired/revoked).
+    3. ``check_organization_membership`` verifies the user has an active
+       membership in ``org_id`` (HTTP 403 if not a member).
+    4. ``establish_tenant_context`` is only reached after both above pass;
+       it calls ``uow.begin()`` and ``uow.set_organization_context(str(org_id))``.
+
+    The endpoint uses ``uow.session`` for any tenant-scoped database
+    operations. On successful verification, the transaction is committed
+    and tenant context is cleared. On exception, the transaction is
+    rolled back and tenant context is cleared.
+
+    Args:
+        org_id: Organization UUID extracted from the path parameter.
+
+    Returns:
+        ``{"status": "member_verified", "org_id": "<org_uuid>", """
+    try:
+        # Perform tenant-scoped database verification using the request-scoped UoW session.
+        from sqlalchemy import select
+        from app.db.models import Organization
+
+        session = uow.session
+
+        # Verify organization exists
+        result = await session.execute(
+            select(Organization).where(Organization.id == org)
+        )
+        organization = result.scalar_one_or_none()
+
+        if organization is None:
+            await uow.rollback()
+            raise HTTPException(
+                status_code=403,
+                detail="Organization not found",
+            )
+
+        # Commit the transaction and clear tenant context
+        await uow.commit()
+
+        return {
+            "status": "member_verified",
+            "org_id": str(org),
+            "user_id": str(authenticated_user),
+        }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        await uow.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail="Internal server error during organization verification",
+        ) from e
 
 
 @app.get("/")

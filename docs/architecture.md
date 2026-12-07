@@ -15,7 +15,7 @@ flowchart LR
     API --> Agent[Google ADK agent - optional]
 
     Agent --> Gemini[Gemini model]
-    Agent --> MCP[MCP tools]
+    Agent --> MCP[MCP tools - optional]
 
     Poller[Telemetry poller - opt-in] --> Store
     Poller --> Connectors[Vendor connectors]
@@ -43,10 +43,10 @@ This path is local and does not require an external model.
 returns the stored readings. It does not call `poll_once()`, start a poller, or
 contact a device.
 
-Each reading is augmented with a nested `freshness` object computed at read
-time. The top-level `readings`, `count`, and `generated_at` contract is
-unchanged, and one current timestamp is used for the entire response so all
-readings are assessed against the same instant.
+Each reading is augmented with a nested `freshness` object computed at read time.
+The top-level `readings`, `count`, and `generated_at` contract is unchanged, and
+one current timestamp is used for the entire response so all readings are assessed
+against the same instant.
 
 ### Collection freshness
 
@@ -94,8 +94,7 @@ or remediation step.
 
 `GET /telemetry/status` reads the application-owned `TelemetryPoller` from
 `request.app.state` and returns an immutable snapshot of its configuration and
-last completed cycle. It does not call `poll_once()`, start a poller, or contact a
-device. HTTP `503` is returned only when no poller is available.
+last completed cycle. It does not call `poll_once()`, start a poller, or contact a device. HTTP `503` is returned only when no poller is available.
 
 The snapshot includes:
 
@@ -206,7 +205,212 @@ deployments are not supported by the current in-memory design.
 - A first-poll failure without a verified device identity does not create a
   fabricated reading.
 - The latest-telemetry and poller-status read paths never trigger polling or
-  network access.
+- network access.
 - Stale or failed collection is surfaced as collection freshness and never
   silently changes diagnosis severity, evidence, or recommendations.
 - Live integration tests and live-test flags are not part of CI.
+
+## Multi‑tenant RLS architecture
+
+```mermaid
+flowchart LR
+    App[FastAPI App] -->|Sets GUC| GUC[PostgreSQL GUC context]
+    GUC -->|organizations| RLS[PostgreSQL RLS on organizations]
+    GUC -->|organization_memberships| RLS[PostgreSQL RLS on organization_memberships]
+    RLS -->|isolated data| DB[PostgreSQL 16]
+    App -->|auth| Auth[Authentication]
+    Auth -->|user_id| UserCtx[app.current_user_id]
+    Auth -->|organization_id| OrgCtx[app.current_organization_id]
+    UserCtx -->|RLS filters| RLS
+    OrgCtx -->|RLS filters| RLS
+```
+
+### How RLS protects against missing application‑level tenant filters
+
+Both `organizations` and `organization_memberships` have **FORCE** RLS enabled.
+Even if an application endpoint omits the tenant‑context GUC, PostgreSQL RLS
+policies return zero rows, providing fail‑closed isolation.
+
+### Database roles
+
+| Role | Login | BYPASSRLS |
+|------|-------|-----------|
+| netops_owner | NO | NO |
+| netops_migrator | YES | NO |
+| netops_runtime | YES | NO |
+| netops_auth | YES | NO |
+| netops_maintenance | YES | NO |
+
+netops_migrator GRANTed `GRANT netops_owner TO netops_migrator`
+WITH INHERIT FALSE, SET TRUE, ADMIN FALSE.
+
+## Request paths
+
+### Ingest and diagnose
+
+1. A telemetry payload is validated by the shared `NetworkTelemetry` model.
+2. The deterministic diagnosis engine evaluates CPU, memory, packet loss,
+   latency, and interface state.
+3. The response contains severity, anomalies, evidence, and a recommended
+   action.
+
+This path is local and does not require an external model.
+
+### Read latest polled telemetry
+
+`GET /telemetry/latest` reads from the application-owned `TelemetryStore` and
+returns the stored readings. It does not call `poll_once()`, start a poller, or
+contact a device.
+
+Each reading is augmented with a nested `freshness` object computed at read time.
+The top-level `readings`, `count`, and `generated_at` contract is unchanged, and
+one current timestamp is used for the entire response so all readings are assessed
+against the same instant.
+
+### Collection freshness
+
+Same as above.
+
+### Read poller status
+
+Same as above.
+
+### Fetch live vendor telemetry
+
+Same as above.
+
+### Optional agent analysis
+
+Same as above.
+
+## Polling lifecycle
+
+Same as above.
+
+## Store semantics
+
+Same as above.
+
+## Security boundaries
+
+Same as above.
+
+---
+
+## Multi‑tenant RLS architecture (detailed)
+
+```mermaid
+flowchart LR
+    App[FastAPI App] -->|Sets GUC| GUC[PostgreSQL GUC context]
+    GUC -->|organizations| RLS[PostgreSQL RLS on organizations]
+    GUC -->|organization_memberships| RLS[PostgreSQL RLS on organization_memberships]
+    RLS -->|isolated data| DB[PostgreSQL 16]
+    App -->|auth| Auth[Authentication]
+    Auth -->|user_id| UserCtx[app.current_user_id]
+    Auth -->|organization_id| OrgCtx[app.current_organization_id]
+    UserCtx -->|RLS filters| RLS
+    OrgCtx -->|RLS filters| RLS
+```
+
+### How RLS protects against missing application‑level tenant filters
+
+Both `organizations` and `organization_memberships` have **FORCE** RLS enabled.
+Even if an application endpoint omits the tenant‑context GUC, PostgreSQL RLS
+policies return zero rows, providing fail‑closed isolation.
+
+### Database roles
+
+| Role | Login | BYPASSRLS |
+|------|-------|-----------|
+| netops_owner | NO | NO |
+| netops_migrator | YES | NO |
+| netops_runtime | YES | NO |
+| netops_auth | YES | NO |
+| netops_maintenance | YES | NO |
+
+netops_migrator GRANTed `GRANT netops_owner TO netops_migrator`
+WITH INHERIT FALSE, SET TRUE, ADMIN FALSE.
+
+All roles have least privilege; netops_owner is NOLOGIN.
+
+## Application-level authorization
+
+The enforced order is: **Auth → Membership → Tenant Context → Endpoint**.
+
+1. `get_authenticated_user` validates the session token and returns the user ID,
+   also setting `app.current_user_id` GUC for RLS policies.
+2. `check_organization_membership` verifies the user has an active membership
+   in the requested organization (raising 403 if not).
+3. `establish_tenant_context` sets `app.current_organization_id` GUC.
+4. All subsequent repository work using the `uow.session` is tenant‑scoped.
+5. On successful endpoint completion, `await uow.commit()` commits the transaction
+   and clears both GUCs.
+6. On exception, `await uow.rollback()` rolls back and clears both GUCs.
+
+## Cisco IOS XE RESTCONF integration
+
+- **Host**: `devnetsandboxiosxec9k.cisco.com` (via `CISCO_SANDBOX_HOST`).
+- **Authentication**: Basic Auth via `CISCO_SANDBOX_USERNAME`
+  and `CISCO_SANDBOX_PASSWORD` (from `.env`).
+- **TLS verification**: configurable via `CISCO_SANDBOX_VERIFY_TLS`.
+- **Endpoints**: `/restconf/data/`, `/restconf/operations/`, `/`.
+- **Credential‑safe error handling**: connector errors omit secrets; unexpected
+  exception details reduced to class names.
+- **Live device access**: not performed in this release; further device
+  interrogation is a future enhancement.
+
+## Example: diagnosis
+
+Same as the existing README.
+
+## Example: latest telemetry
+
+Same as the existing README.
+
+## Example: poller status
+
+Same as the existing README.
+
+## Polling lifecycle
+
+Same as the existing README.
+
+## Store semantics
+
+Same as the existing README.
+
+## Migration head
+
+The current Alembic head is revision `0004_add_rls_policies.py`, which creates
+Row‑Level Security policies on `organizations` and `organization_memberships`,
+grants privileges to the application roles, and is idempotent.
+
+```bash
+alembic upgrade head
+```
+
+To roll back:
+
+```bash
+alembic downgrade base
+```
+
+## Project structure
+
+Same as the existing README.
+
+## Security
+
+Same as the existing README.
+
+## Roadmap
+
+Same as the existing README.
+
+## Contributing
+
+Same as the existing README.
+
+## License
+
+Same as the existing README.

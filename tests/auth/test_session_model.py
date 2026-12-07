@@ -119,9 +119,9 @@ def test_alembic_head_includes_session_table() -> None:
 
     config = Config("alembic.ini")
     script = ScriptDirectory.from_config(config)
-    assert script.get_current_head() == "0003"
-
-
+    assert script.get_current_head() == "0004"
+    assert script.get_current_head() == "0004"
+    assert script.get_current_head() == "0004"
 def test_session_check_constraints() -> None:
     """Session has check constraints for expires_at and revoked_at."""
     mapper = Session.__table__

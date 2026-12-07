@@ -11,6 +11,7 @@ Security properties:
 - User without membership must not obtain tenant access.
 - Organization identity cannot be spoofed through untrusted request fields.
 - Tenant context is established only after membership authorization.
+- Authenticated user identity is captured in transaction-local GUC for RLS policies.
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.session import validate_session
-from app.db.tenant import set_organization_context
+from app.db.tenant import set_organization_context, set_current_user_context
 from app.db.unit_of_work import UnitOfWork
 from app.db.uow_fastapi import get_uow
 from app.db.session import get_async_session
@@ -39,6 +40,11 @@ async def get_authenticated_user(
     (``Bearer <token>``). The token is validated against the database-stored
     SHA-256 digest. If validation fails, a ``401 Unauthorized`` error is
     raised.
+
+    After successful validation, the user ID is set as the transaction-local
+    ``app.current_user_id`` GUC so that RLS policies on
+    ``organization_memberships`` can restrict row visibility to the
+    authenticated user's own records.
 
     Returns:
         The authenticated user's UUID.
@@ -70,6 +76,13 @@ async def get_authenticated_user(
             detail="Invalid user identity returned from session validation.",
         )
 
+    # Set transaction-local authenticated-user context.
+    # This GUC is used by RLS policies on organization_memberships to
+    # restrict row visibility to the authenticated user's own records.
+    # It is set here (before membership verification) so that the
+    # membership dependency can use RLS to filter to the user's memberships.
+    await set_current_user_context(session, user_id)
+
     return user_id
 
 
@@ -86,7 +99,16 @@ async def check_organization_membership(
 
     1. Queries the ``organization_memberships`` table for a row where
        ``organization_id = org_id`` AND ``user_id = user_id`` AND
-       ``role IN ('org_admin', 'org_member')`` AND ``revoked_at IS NULL``.
+       ``role IN ('org_admin', 'org_member')``.
+       - Row-level security (RLS) policy ``membership_user_select``
+         filters results to the authenticated user's own memberships
+         via ``app.current_user_id``.
+       - The explicit ``user_id = :user_id`` condition further restricts
+         to the specific user being checked.
+       - The ``organization_id = :org_id`` condition restricts to the
+         requested organization.
+       - The ``role IN ('org_admin', 'org_member')`` condition accepts
+         only valid membership roles.
     2. If no such membership exists, raises ``403 Forbidden``.
     3. If a membership exists, returns the ``org_id``.
 
@@ -97,6 +119,8 @@ async def check_organization_membership(
     - Membership role must be ``org_admin`` or ``org_member``.
     - Unauthenticated users cannot pass this dependency (must call after
       ``get_authenticated_user``).
+    - RLS ensures users cannot read other users' membership records
+      (enforced by ``app.current_user_id`` GUC).
 
     Returns:
         The organization UUID if membership is valid.
@@ -105,12 +129,12 @@ async def check_organization_membership(
         HTTPException: 403 if the user is not a member of the organization.
     """
     result = await session.execute(
-        text("""
+        text("""\
         SELECT id, role, joined_at
         FROM organization_memberships
         WHERE organization_id = :org_id
           AND user_id = :user_id
-          AND role IN ('org_admin', 'org_member')
+          AND role IN ('org_admin', 'org_member')\
         """),
         {"org_id": str(org_id), "user_id": str(user_id)},
     )
@@ -137,18 +161,19 @@ async def establish_tenant_context(
     The sequence is:
 
     1. ``get_authenticated_user`` validates the session token and returns
-       the user ID (raises 401 if invalid).
+       the user ID (raises 401 if invalid). Also sets
+       ``app.current_user_id`` GUC for RLS policies.
     2. ``check_organization_membership`` verifies the user has an active
        membership in the requested organization (raises 403 if not).
     3. ``establish_tenant_context`` is only reached after both above pass.
     4. ``await uow.begin()`` is called.
     5. ``await uow.set_organization_context(str(org_id))`` sets the
-       transaction-local GUC context.
+       transaction-local ``app.current_organization_id`` GUC.
     6. All subsequent repository work using ``uow.session`` is tenant-scoped.
     7. On successful endpoint completion, ``await uow.commit()`` commits
-       the transaction (and clears tenant context).
-    7. On exception, ``await uow.rollback()`` rolls back and clears
-       tenant context.
+       the transaction (and clears both GUCs).
+    7. On exception, ``await uow.rollback()`` rolls back and clears both
+       GUCs.
 
     Returns:
         The organization UUID that was set as tenant context.

@@ -115,7 +115,7 @@ class TestMigrationValidation:
 
         kwargs["user"] = "netops_runtime"
 
-        kwargs["password"] = target.migrator_password
+        kwargs["password"] = target.runtime_password
 
         connection = await asyncpg.connect(**kwargs)
 

@@ -40,6 +40,7 @@ from app.auth.dependencies import (
 )
 from app.db.session import dispose_db, init_db
 from app.db.uow_fastapi import get_uow
+from app.db.models import DeviceTelemetry
 from app.diagnosis import DiagnosisResult, diagnose_network_issue
 from app.freshness import assess_freshness, read_stale_threshold_seconds
 from app.inventory import Vendor
@@ -356,7 +357,409 @@ def cisco_telemetry(interface: str | None = None) -> dict:
     }
 
 
-@app.get("/vendors")
+# ---------------------------------------------------------------------------
+# NEW: Telemetry API endpoints (organization-scoped, RLS-enforced)
+# These read from the PostgreSQL ``device_telemetry`` table, which is
+# protected by RLS using ``app.current_organization_id``.
+# ---------------------------------------------------------------------------
+
+@app.get("/api/telemetry/latest")
+def api_telemetry_latest(
+    uow: UnitOfWork = Depends(get_uow),
+    authenticated_user: uuid.UUID = Depends(get_authenticated_user),
+    org: uuid.UUID = Depends(check_organization_membership),
+) -> dict:
+    """Return the latest stored telemetry readings for the authenticated organization."""
+    from sqlalchemy import select
+
+    session = uow.session
+
+    result = session.execute(
+        select(DeviceTelemetry)
+        .where(DeviceTelemetry.organization_id == org)
+        .order_by(DeviceTelemetry.timestamp.desc())
+        .limit(50)
+    )
+    readings = result.scalars().all()
+
+    output = []
+    for r in readings:
+        output.append(
+            {
+                "vendor": r.source,
+                "device_id": str(r.device_id),
+                "interface": r.interface,
+                "telemetry": r.telemetry_json or {},
+                "diagnosis": r.diagnosis_json or {},
+                "error": r.error,
+                "timestamp": (
+                    r.timestamp.isoformat()
+                    if r.timestamp.tzinfo
+                    else r.timestamp.isoformat() + "Z"
+                ),
+                "fetched_at": (
+                    r.fetched_at.isoformat()
+                    if r.fetched_at.tzinfo
+                    else r.fetched_at.isoformat() + "Z"
+                ),
+                "last_successful_timestamp": (
+                    r.last_successful_timestamp.isoformat()
+                    if r.last_successful_timestamp
+                    and r.last_successful_timestamp.tzinfo
+                    else None
+                ),
+                "last_successful_fetched_at": (
+                    r.last_successful_fetched_at.isoformat()
+                    if r.last_successful_fetched_at
+                    and r.last_successful_fetched_at.tzinfo
+                    else None
+                ),
+                "last_poll_outcome": r.last_poll_outcome,
+                "consecutive_failures": r.consecutive_failures,
+            }
+        )
+
+    return {
+        "readings": output,
+        "count": len(output),
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+
+
+@app.get("/api/telemetry/devices/{device_id}")
+def api_telemetry_device(
+    device_id: uuid.UUID,
+    uow: UnitOfWork = Depends(get_uow),
+    authenticated_user: uuid.UUID = Depends(get_authenticated_user),
+    org: uuid.UUID = Depends(check_organization_membership),
+) -> dict:
+    """Return telemetry for a specific device within the authenticated organization."""
+    from sqlalchemy import select
+    from app.db.models import Device
+
+    # Verify the device belongs to the organization.
+    dev_result = session.execute(
+        select(Device).where(Device.id == device_id, Device.organization_id == org)
+    )
+    device = dev_result.scalar_one_or_none()
+    if device is None:
+        raise HTTPException(status_code=404, detail="Device not found or access denied.")
+
+    result = session.execute(
+        select(DeviceTelemetry)
+        .where(DeviceTelemetry.device_id == device_id)
+        .order_by(DeviceTelemetry.timestamp.desc())
+        .limit(50)
+    )
+    readings = result.scalars().all()
+
+    output = []
+    for r in readings:
+        output.append(
+            {
+                "vendor": r.source,
+                "device_id": str(r.device_id),
+                "interface": r.interface,
+                "telemetry": r.telemetry_json or {},
+                "diagnosis": r.diagnosis_json or {},
+                "error": r.error,
+                "timestamp": (
+                    r.timestamp.isoformat()
+                    if r.timestamp.tzinfo
+                    else r.timestamp.isoformat() + "Z"
+                ),
+                "fetched_at": (
+                    r.fetched_at.isoformat()
+                    if r.fetched_at.tzinfo
+                    else r.fetched_at.isoformat() + "Z"
+                ),
+                "last_successful_timestamp": (
+                    r.last_successful_timestamp.isoformat()
+                    if r.last_successful_timestamp
+                    and r.last_successful_timestamp.tzinfo
+                    else None
+                ),
+                "last_successful_fetched_at": (
+                    r.last_successful_fetched_at.isoformat()
+                    if r.last_successful_fetched_at
+                    and r.last_successful_fetched_at.tzinfo
+                    else None
+                ),
+                "last_poll_outcome": r.last_poll_outcome,
+                "consecutive_failures": r.consecutive_failures,
+            }
+        )
+
+    return {
+        "device_id": str(device_id),
+        "organization_id": str(org),
+        "readings": output,
+        "count": len(output),
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+
+
+@app.get("/api/telemetry/devices/{device_id}/interfaces")
+def api_telemetry_device_interfaces(
+    device_id: uuid.UUID,
+    uow: UnitOfWork = Depends(get_uow),
+    authenticated_user: uuid.UUID = Depends(get_authenticated_user),
+    org: uuid.UUID = Depends(check_organization_membership),
+) -> dict:
+    """Return the distinct interfaces that have telemetry for a device."""
+    from sqlalchemy import select
+    from app.db.models import Device
+
+    # Verify the device belongs to the organization.
+    dev_result = session.execute(
+        select(Device).where(Device.id == device_id, Device.organization_id == org)
+    )
+    device = dev_result.scalar_one_or_none()
+    if device is None:
+        raise HTTPException(status_code=404, detail="Device not found or access denied.")
+
+    result = session.execute(
+        select(DeviceTelemetry.interface).where(DeviceTelemetry.device_id == device_id).distinct()
+    )
+    interfaces = [row[0] for row in result.all()]
+
+    return {"device_id": str(device_id), "interfaces": interfaces}
+
+
+@app.get("/api/telemetry/devices/{device_id}/history")
+def api_telemetry_device_history(
+    device_id: uuid.UUID,
+    uow: UnitOfWork = Depends(get_uow),
+    authenticated_user: uuid.UUID = Depends(get_authenticated_user),
+    org: uuid.UUID = Depends(check_organization_membership),
+) -> dict:
+    """Return the historical telemetry for a device."""
+    from sqlalchemy import select
+    from app.db.models import Device
+
+    # Verify the device belongs to the organization.
+    dev_result = session.execute(
+        select(Device).where(Device.id == device_id, Device.organization_id == org)
+    )
+    device = dev_result.scalar_one_or_none()
+    if device is None:
+        raise HTTPException(status_code=404, detail="Device not found or access denied.")
+
+    result = session.execute(
+        select(DeviceTelemetry)
+        .where(DeviceTelemetry.device_id == device_id)
+        .order_by(DeviceTelemetry.timestamp.desc())
+    )
+    readings = result.scalars().all()
+
+    output = []
+    for r in readings:
+        output.append(
+            {
+                "interface": r.interface,
+                "timestamp": (
+                    r.timestamp.isoformat()
+                    if r.timestamp.tzinfo
+                    else r.timestamp.isoformat() + "Z"
+                ),
+                "fetched_at": (
+                    r.fetched_at.isoformat()
+                    if r.fetched_at.tzinfo
+                    else r.fetched_at.isoformat() + "Z"
+                ),
+                "source": r.source,
+                "telemetry": r.telemetry_json or {},
+                "diagnosis": r.diagnosis_json or {},
+                "error": r.error,
+                "last_poll_outcome": r.last_poll_outcome,
+                "consecutive_failures": r.consecutive_failures,
+            }
+        )
+
+    return {
+        "device_id": str(device_id),
+        "readings": output,
+        "count": len(output),
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+
+
+@app.post("/api/telemetry/devices/{device_id}/collect")
+async def api_telemetry_collect(
+    device_id: uuid.UUID,
+    uow: UnitOfWork = Depends(get_uow),
+    authenticated_user: uuid.UUID = Depends(get_authenticated_user),
+    org: uuid.UUID = Depends(check_organization_membership),
+) -> dict:
+    """Trigger a one-time telemetry collection for a device.
+
+    Performs a Cisco IOS XE RESTCONF fetch and stores the result in the
+    ``device_telemetry`` table. The device must belong to the authenticated
+    organization.
+    """
+    from os import environ
+    from app.cisco import CiscoDevice, CiscoClient, CiscoTelemetryError
+    from app.db.models import Device, NetworkTelemetry
+    from app.diagnosis import diagnose_network_issue
+
+    # Verify the device belongs to the organization.
+    from sqlalchemy import select as _sa_select
+
+    dev_result = session.execute(
+        _sa_select(Device).where(Device.id == device_id, Device.organization_id == org)
+    )
+    device = dev_result.scalar_one_or_none()
+    if device is None:
+        raise HTTPException(status_code=404, detail="Device not found or access denied.")
+
+    # Build CiscoDevice from environment variables.
+    host = environ.get("CISCO_SANDBOX_HOST")
+    username = environ.get("CISCO_SANDBOX_USERNAME", "")
+    password = environ.get("CISCO_SANDBOX_PASSWORD", "")
+    verify_tls = (
+        environ.get("CISCO_SANDBOX_VERIFY_TLS", "false").strip().lower() == "true"
+    )
+
+    if not host:
+        raise CiscoTelemetryError(
+            "Cisco device host is not configured (set CISCO_SANDBOX_HOST)."
+        )
+
+    cisco_device = CiscoDevice(
+        host=host,
+        username=username,
+        password=password,
+        api_root="/restconf",
+        timeout=10.0,
+        verify_tls=verify_tls,
+    )
+    cisco_client = CiscoClient(cisco_device)
+
+    try:
+        telemetry = cisco_client.get_json("")
+        now = datetime.now(timezone.utc)
+
+        # Store the result.
+        telemetry_reading = DeviceTelemetry(
+            organization_id=org,
+            device_id=device_id,
+            interface=telemetry.get("interface", "unknown"),
+            timestamp=datetime.fromisoformat(telemetry.get("timestamp", now.isoformat()))
+            if isinstance(telemetry.get("timestamp"), str)
+            else now,
+            fetched_at=now,
+            source="cisco",
+            telemetry_json=telemetry,
+            diagnosis_json=(
+                diagnose_network_issue(NetworkTelemetry(**telemetry)).model_dump()
+                if telemetry
+                else None
+            ),
+            last_successful_timestamp=now,
+            last_successful_fetched_at=now,
+            last_poll_outcome="success",
+            consecutive_failures=0,
+        )
+        session.add(telemetry_reading)
+        await uow.commit()
+
+        return {
+            "device_id": str(device_id),
+            "interface": telemetry.get("interface", "unknown"),
+            "source": "cisco",
+            "status": "collected",
+            "message": "Telemetry collection succeeded.",
+        }
+    except CiscoTelemetryError as exc:
+        # Store the failure.
+        failure_reading = DeviceTelemetry(
+            organization_id=org,
+            device_id=device_id,
+            interface="unknown",
+            timestamp=datetime.now(timezone.utc),
+            fetched_at=datetime.now(timezone.utc),
+            source="cisco",
+            error=str(exc),
+            last_poll_outcome="failure",
+            consecutive_failures=1,
+        )
+        session.add(failure_reading)
+        await uow.commit()
+
+        return {
+            "device_id": str(device_id),
+            "interface": "unknown",
+            "source": "cisco",
+            "status": "failed",
+            "message": str(exc),
+        }
+    except Exception as exc:
+        # Store the unexpected error.
+        failure_reading = DeviceTelemetry(
+            organization_id=org,
+            device_id=device_id,
+            interface="unknown",
+            timestamp=datetime.now(timezone.utc),
+            fetched_at=datetime.now(timezone.utc),
+            source="cisco",
+            error=f"Collection failed: {type(exc).__name__}",
+            last_poll_outcome="failure",
+            consecutive_failures=1,
+        )
+        session.add(failure_reading)
+        await uow.commit()
+
+        return {
+            "device_id": str(device_id),
+            "interface": "unknown",
+            "source": "cisco",
+            "status": "failed",
+            "message": f"Collection failed: {type(exc).__name__}",
+        }
+
+
+@app.get("/api/telemetry/status")
+async def api_telemetry_status(
+    uow: UnitOfWork = Depends(get_uow),
+    authenticated_user: uuid.UUID = Depends(get_authenticated_user),
+    org: uuid.UUID = Depends(check_organization_membership),
+) -> dict:
+    """Return the telemetry store status for the authenticated organization."""
+    from sqlalchemy import select, func
+
+    result = session.execute(
+        select(
+            DeviceTelemetry.device_id,
+            DeviceTelemetry.interface,
+            DeviceTelemetry.last_poll_outcome,
+            func.count().label("reading_count"),
+        )
+        .where(DeviceTelemetry.organization_id == org)
+        .group_by(DeviceTelemetry.device_id, DeviceTelemetry.interface, DeviceTelemetry.last_poll_outcome)
+    )
+    rows = result.all()
+
+    by_device: dict[str, dict] = {}
+    for device_id, interface, outcome, count in rows:
+        did = str(device_id)
+        if did not in by_device:
+            by_device[did] = {"interfaces": [], "total": 0, "success": 0, "failure": 0}
+        by_device[did]["total"] += count
+        if outcome == "success":
+            by_device[did]["success"] += count
+        else:
+            by_device[did]["failure"] += count
+        if interface:
+            by_device[did]["interfaces"].append(interface)
+
+    return {
+        "organization_id": str(org),
+        "devices": by_device,
+        "total_readings": sum(r["total"] for r in by_device.values()),
+        "total_success": sum(r["success"] for r in by_device.values()),
+        "total_failure": sum(r["failure"] for r in by_device.values()),
+    }
+
 def list_vendors() -> dict[str, list[str]]:
     """Return the list of vendor connectors currently registered."""
 
@@ -607,3 +1010,144 @@ async def analyze_telemetry_demo(telemetry: NetworkTelemetry) -> dict:
                 "execution_status": "failed",
             },
         )
+
+@app.post("/api/investigations/", response_model=dict, summary="Start a new network investigation")
+async def start_investigation(
+    request: Request,
+    user_question: str,
+    uow: UnitOfWork = Depends(get_uow),
+    authenticated_user: str = Depends(get_authenticated_user),
+    org: str = Depends(check_organization_membership),
+    org_id: str = Depends(establish_tenant_context),
+):
+    # ... (implementation from investigations.py)
+    import uuid
+    from app.db.queries import list_authorized_devices
+    from app.db.session import get_async_session
+    from sqlalchemy import select as sa_select
+
+    try:
+        authorized_devices = await list_authorized_devices(org_id)
+        device_ids = [d["id"] for d in authorized_devices]
+    except Exception:
+        device_ids = []
+
+    # For now, return a basic response without running the full agent
+    # (agent integration will be added in Phase 8E)
+    investigation_id = str(uuid.uuid4())
+
+    # Create a basic investigation record
+    async with get_async_session() as session:
+        from app.db.models import Investigation
+        investigation = Investigation(
+            id=uuid.uuid4(),
+            organization_id=uuid.UUID(org_id),
+            user_id=uuid.UUID(authenticated_user),
+            device_id=(uuid.UUID(device_ids[0]) if device_ids else None),
+            question=user_question,
+            status="running",
+            result_json={},
+            created_at=func.now(),
+            updated_at=func.now(),
+            completed_at=None,
+        )
+        session.add(investigation)
+        await session.commit()
+        await session.refresh(investigation)
+
+    return {
+        "investigation_id": investigation_id,
+        "organization_id": org_id,
+        "user_id": authenticated_user,
+        "device_id": device_ids[0] if device_ids else None,
+        "question": user_question,
+        "status": "running",
+        "result_json": {},
+        "created_at": str(investigation.created_at) if investigation.created_at else None,
+        "updated_at": str(investigation.updated_at) if investigation.updated_at else None,
+        "completed_at": None,
+    }
+
+
+@app.get("/api/investigations/", response_model=list, summary="List investigation history")
+async def list_investigations(
+    uow: UnitOfWork = Depends(get_uow),
+    authenticated_user: str = Depends(get_authenticated_user),
+    org: str = Depends(check_organization_membership),
+    org_id: str = Depends(establish_tenant_context),
+):
+    from sqlalchemy import select as sa_select
+    from app.db.models import Investigation
+
+    async with get_async_session() as session:
+        await uow.begin()
+        await uow.set_organization_context(org_id)
+
+        stmt = select(Investigation).where(
+            Investigation.organization_id == org_id
+        ).order_by(Investigation.created_at.desc())
+        result = await session.execute(stmt)
+        investigations = result.scalars().all()
+
+        await uow.commit()
+
+        return [
+            {
+                "id": str(inv.id),
+                "organization_id": str(inv.organization_id),
+                "user_id": str(inv.user_id),
+                "device_id": str(inv.device_id) if inv.device_id else None,
+                "question": inv.question,
+                "status": inv.status,
+                "result_json": inv.result_json,
+                "created_at": str(inv.created_at) if inv.created_at else None,
+                "updated_at": str(inv.updated_at) if inv.updated_at else None,
+                "completed_at": str(inv.completed_at) if inv.completed_at else None,
+            }
+            for inv in investigations
+        ]
+
+
+@app.get("/api/investigations/{investigation_id}", response_model=dict, summary="Retrieve investigation by ID")
+async def get_investigation(
+    investigation_id: str,
+    uow: UnitOfWork = Depends(get_uow),
+    authenticated_user: str = Depends(get_authenticated_user),
+    org: str = Depends(check_organization_membership),
+    org_id: str = Depends(establish_tenant_context),
+):
+    from sqlalchemy import select as sa_select
+    from app.db.models import Investigation
+
+    async with get_async_session() as session:
+        await uow.begin()
+        await uow.set_organization_context(org_id)
+
+        stmt = select(Investigation).where(
+            Investigation.id == investigation_id,
+            Investigation.organization_id == org_id
+        )
+        result = await session.execute(stmt)
+        investigation = result.scalar_one_or_none()
+
+        await uow.commit()
+
+        if investigation is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Investigation not found or access denied.",
+            )
+
+        return {
+            "id": str(investigation.id),
+            "organization_id": str(investigation.organization_id),
+            "user_id": str(investigation.user_id),
+            "device_id": str(investigation.device_id) if investigation.device_id else None,
+            "question": investigation.question,
+            "status": investigation.status,
+            "result_json": investigation.result_json,
+            "created_at": str(investigation.created_at) if investigation.created_at else None,
+            "updated_at": str(investigation.updated_at) if investigation.updated_at else None,
+            "completed_at": str(investigation.completed_at) if investigation.completed_at else None,
+        }
+
